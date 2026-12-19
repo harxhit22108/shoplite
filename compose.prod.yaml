@@ -1,0 +1,49 @@
+# Production hardening: resource limits + aggressive log rotation.
+# Use with:
+#   COMPOSE_FILE=compose.yaml,compose.prod.yaml docker compose up -d --build
+# (this also excludes compose.override.yaml, so dev overrides stay out)
+
+services:
+  api:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 256M
+    logging: &prod-logging
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  frontend:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *prod-logging
+
+  nginx:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+    logging: *prod-logging
+
+  db:
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 512M
+    logging: *prod-logging
+
+  redis:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 160M
+    logging: *prod-logging

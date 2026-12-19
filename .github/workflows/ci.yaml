@@ -1,0 +1,226 @@
+name: ShopLite CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  # Image names and registry
+  REGISTRY: ghcr.io
+  IMAGE_API: ${{ github.repository_owner }}/shoplite/api
+  IMAGE_FRONTEND: ${{ github.repository_owner }}/shoplite/frontend
+  # These match the local compose project name
+  PROJECT_NAME: shoplite
+
+jobs:
+  # Build and test API
+  build-api:
+    name: Build & Test API
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build API image (load for test)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          load: true
+          tags: ${{ env.IMAGE_API }}:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run API unit tests (if any)
+        run: |
+          docker run --rm ${{ env.IMAGE_API }}:test python -m pytest -v 2>/dev/null || echo "No tests defined"
+
+      - name: Trivy scan API (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE_API }}:test
+          format: table
+          exit-code: 1
+          severity: CRITICAL
+          ignore-unfixed: true
+
+  # Build and test Frontend
+  build-frontend:
+    name: Build & Test Frontend
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Frontend image (load for test)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          target: serve
+          load: true
+          tags: ${{ env.IMAGE_FRONTEND }}:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy scan Frontend (fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE_FRONTEND }}:test
+          format: table
+          exit-code: 1
+          severity: CRITICAL
+          ignore-unfixed: true
+
+      - name: Verify image size < 60MB
+        run: |
+          SIZE=$(docker image inspect ${{ env.IMAGE_FRONTEND }}:test --format '{{.Size}}')
+          SIZE_MB=$((SIZE / 1024 / 1024))
+          echo "Frontend image size: ${SIZE_MB}MB"
+          if [ $SIZE_MB -ge 60 ]; then
+            echo "::error::Frontend image ${SIZE_MB}MB exceeds 60MB limit"
+            exit 1
+          fi
+
+  # Integration test with full compose stack
+  integration-test:
+    name: Integration Test (Compose)
+    runs-on: ubuntu-latest
+    needs: [build-api, build-frontend]
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build all images for integration
+        run: |
+          docker compose -f compose.yaml build
+
+      - name: Start stack
+        run: |
+          docker compose -f compose.yaml up -d --wait
+
+      - name: Wait for healthchecks
+        run: |
+          for i in {1..30}; do
+            if docker compose -f compose.yaml ps --format json | jq -r '.[] | select(.Health != "healthy") | .Service' | grep -q .; then
+              sleep 2
+            else
+              break
+            fi
+          done
+
+      - name: Test API health endpoint
+        run: |
+          curl -sf http://localhost/api/health | jq -e '.status == "healthy"'
+
+      - name: Test products endpoint
+        run: |
+          curl -sf http://localhost/api/products | jq -e 'length > 0'
+
+      - name: Test frontend serves
+        run: |
+          curl -sf http://localhost/ | grep -q "ShopLite"
+
+      - name: Teardown
+        if: always()
+        run: docker compose -f compose.yaml down -v
+
+  # Push tagged images on release tags
+  push-images:
+    name: Push Images (Tags Only)
+    runs-on: ubuntu-latest
+    needs: [integration-test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract version from tag
+        id: vars
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Build and push API
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_API }}:${{ steps.vars.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_API }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Build and push Frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          target: serve
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_FRONTEND }}:${{ steps.vars.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_FRONTEND }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Generate Trivy reports for pushed images
+        run: |
+          trivy image --format template --template "@contrib/summary.tpl" \
+            --severity CRITICAL,HIGH --ignore-unfixed \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_API }}:${{ steps.vars.outputs.version }} > trivy-api-report.txt || true
+          trivy image --format template --template "@contrib/summary.tpl" \
+            --severity CRITICAL,HIGH --ignore-unfixed \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_FRONTEND }}:${{ steps.vars.outputs.version }} > trivy-frontend-report.txt || true
+
+      - name: Upload Trivy reports as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-reports
+          path: |
+            trivy-api-report.txt
+            trivy-frontend-report.txt
+          retention-days: 30

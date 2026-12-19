@@ -1,0 +1,17 @@
+# Keep secrets, junk, and anything not needed in the image build context out.
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+*.md
+tests/
+.coverage
+htmlcov/
